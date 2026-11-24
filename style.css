@@ -563,3 +563,40 @@ footer {
   padding: 0.5rem 0.85rem;
   font-size: 0.82rem;
 }
+
+/* --- Foto crop di hasil scan --- */
+.result-crop-wrap {
+  margin-bottom: 0.9rem;
+  padding: 0.6rem;
+  background: #f7f8fa;
+  border: 1px solid #e5e7eb;
+  border-radius: 8px;
+  text-align: center;
+}
+.result-crop-wrap img {
+  max-width: 100%;
+  max-height: 180px;
+  border-radius: 6px;
+  border: 1px solid #d1d5db;
+  object-fit: contain;
+}
+
+/* --- Teks mentah OCR (diagnosa) --- */
+.ocr-debug {
+  margin-top: 1rem;
+  font-size: 0.8rem;
+  color: #57606a;
+}
+.ocr-debug summary { cursor: pointer; }
+.ocr-debug pre {
+  margin-top: 0.5rem;
+  padding: 0.6rem 0.75rem;
+  background: #f6f8fa;
+  border: 1px solid #e5e7eb;
+  border-radius: 6px;
+  white-space: pre-wrap;
+  word-break: break-word;
+  font-size: 0.74rem;
+  max-height: 220px;
+  overflow: auto;
+}

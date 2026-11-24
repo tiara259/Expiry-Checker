@@ -69,38 +69,7 @@
           <p id="progress-text">Memproses…</p>
           <div id="progress-bar-track"><div id="progress-bar"></div></div>
           <!-- Per-variant progress rows (shown during multi-pass OCR) -->
-          <div id="variant-progress-list" class="hidden">
-            <div class="variant-row" id="vrow-original">
-              <span class="vname">Foto Asli</span>
-              <div class="vbar-track"><div class="vbar" id="vbar-original"></div></div>
-              <span class="vstatus" id="vstatus-original">menunggu…</span>
-            </div>
-            <div class="variant-row" id="vrow-upscale">
-              <span class="vname">Perbesar</span>
-              <div class="vbar-track"><div class="vbar" id="vbar-upscale"></div></div>
-              <span class="vstatus" id="vstatus-upscale">menunggu…</span>
-            </div>
-            <div class="variant-row" id="vrow-gray">
-              <span class="vname">Grayscale</span>
-              <div class="vbar-track"><div class="vbar" id="vbar-gray"></div></div>
-              <span class="vstatus" id="vstatus-gray">menunggu…</span>
-            </div>
-            <div class="variant-row" id="vrow-contrast">
-              <span class="vname">Kontras Tinggi</span>
-              <div class="vbar-track"><div class="vbar" id="vbar-contrast"></div></div>
-              <span class="vstatus" id="vstatus-contrast">menunggu…</span>
-            </div>
-            <div class="variant-row" id="vrow-threshold">
-              <span class="vname">Threshold</span>
-              <div class="vbar-track"><div class="vbar" id="vbar-threshold"></div></div>
-              <span class="vstatus" id="vstatus-threshold">menunggu…</span>
-            </div>
-            <div class="variant-row" id="vrow-invert">
-              <span class="vname">Threshold Invert</span>
-              <div class="vbar-track"><div class="vbar" id="vbar-invert"></div></div>
-              <span class="vstatus" id="vstatus-invert">menunggu…</span>
-            </div>
-          </div>
+          <div id="variant-progress-list" class="hidden"></div>
         </div>
         <div class="btn-row">
           <button id="btn-scan" class="btn btn-primary">🔍 Scan Sekarang</button>
@@ -114,9 +83,15 @@
       <div class="card">
         <h2>Hasil Scan</h2>
 
+        <!-- Foto hasil crop: selalu tampil, berhasil maupun gagal -->
+        <div id="result-crop-wrap" class="result-crop-wrap hidden">
+          <p class="hint small">Area yang discan:</p>
+          <img id="result-crop-img" alt="Foto hasil crop yang discan" />
+        </div>
+
         <!-- Info versi gambar yang berhasil terbaca (dipakai oleh app.js) -->
         <div id="result-source" class="result-source-label hidden">
-          Terbaca dari versi: <strong id="result-source-name"></strong>
+          Dasar hasil: terbaca di <strong id="result-source-name"></strong>
         </div>
 
         <div id="result-found" class="hidden">
@@ -159,10 +134,10 @@
         </div>
 
         <div id="result-not-found" class="hidden">
-          <p class="alert alert-warning">⚠️ Tanggal kedaluwarsa tidak dapat dipastikan.<br>Kemungkinan penyebab: foto buram, tulisan timbul, atau tanggal tidak ada label.</p>
+          <p class="alert alert-warning">⚠️ Tanggal kedaluwarsa tidak dapat dipastikan.<br>Cek foto crop di atas: apakah tulisan tanggal terlihat jelas dan tidak terpotong?</p>
           <ul class="recovery-list">
             <li>📸 Foto ulang dengan pencahayaan lebih baik</li>
-            <li>✂️ Crop hanya area tanggal, lalu scan ulang</li>
+            <li>✂️ Crop pas di baris tanggal (EXP / ED) dengan sedikit margin, jangan terpotong</li>
             <li>🔦 Gunakan flash atau cahaya samping untuk tulisan timbul</li>
           </ul>
           <div class="btn-row" style="margin-top:0.75rem">
@@ -175,11 +150,11 @@
             <p class="manual-input-label">✏️ Atau masukkan tanggal secara manual:</p>
             <div class="manual-input-row">
               <input type="text" id="manual-date-input"
-                     placeholder="cth: 06/2026 atau 15/06/2026"
-                     class="manual-input" maxlength="12" />
+                     placeholder="cth: 21 FEB 2029 / 21/02/2029 / 02/2029"
+                     class="manual-input" maxlength="24" />
               <button id="btn-manual-submit" class="btn btn-primary">Konfirmasi</button>
             </div>
-            <p id="manual-date-error" class="manual-input-error hidden">Format tidak dikenali. Coba: 06/2026 atau 15/06/2026</p>
+            <p id="manual-date-error" class="manual-input-error hidden">Format tidak dikenali. Coba: 21 FEB 2029, 21/02/2029, atau 02/2029</p>
           </div>
         </div>
 
@@ -190,6 +165,11 @@
             <button id="btn-retry-upload-err" class="btn btn-secondary">📁 Upload Foto Baru</button>
           </div>
         </div>
+
+        <details id="ocr-debug" class="ocr-debug hidden">
+          <summary>Lihat teks yang terbaca OCR</summary>
+          <pre id="ocr-debug-text"></pre>
+        </details>
 
         <div class="btn-row">
           <button id="btn-scan-again" class="btn btn-primary">🔄 Scan Lagi</button>

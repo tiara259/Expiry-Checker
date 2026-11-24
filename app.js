@@ -59,6 +59,7 @@ fileInput.addEventListener('change', (e) => {
   const file = e.target.files[0];
   if (!file) return;
   state.originalFile = file;
+  getWorker().catch(() => {});   // muat mesin OCR di latar belakang sambil Anda mengatur crop
 
   const reader = new FileReader();
   reader.onload = (ev) => {
@@ -310,18 +311,26 @@ btnScan.addEventListener('click', async () => {
 
     setProgress(5, 'Menyiapkan preprocessing…');
 
-    const { result, variantLabel } = await runMultiPassOCR(imgEl);
+    const { result, variantLabel, texts } = await runMultiPassOCR(imgEl);
 
     setProgress(100, 'Selesai!');
     setTimeout(() => {
-      renderResult({ result, variantLabel });
-      showOnly('result');
+      try {
+        renderResult({ result, variantLabel, texts });
+      } catch (e) {
+        console.error('Render error:', e);
+        showCropInResult();
+        showResultPanels('result-not-found');
+      }
+      showOnly('result');   // selalu tampilkan bagian hasil, apa pun yang terjadi
     }, 350);
 
   } catch (err) {
     console.error('Scan error:', err);
     setProgress(0, '');
     progressWrap.classList.add('hidden');
+    showCropInResult();
+    showOcrDebug(null);
     showResultPanels('result-error');
     showOnly('result');
   }
@@ -393,6 +402,13 @@ function parseManualDate(raw) {
                      normalizedDate: normalizeDate(parsed) };
   }
 
+  // Format lain (21 FEB 2029, 21-FEB-29, FEB 2029, dll.) → pakai mesin pembaca yang sama
+  const ex = extractExpiryDate('EXP ' + raw.trim());
+  if (ex && ex.type === 'certain') {
+    const e = ex.extraction;
+    return { parsed: null, dateObject: e.dateObject, patternName: e.patternName,
+             displayDate: e.displayDate, normalizedDate: e.normalizedDate };
+  }
   return null;
 }
 
@@ -433,150 +449,223 @@ function loadImage(src) {
 }
 
 /* ============================================================
-   PREPROCESSING VARIANTS
-   Each function takes an HTMLImageElement, returns a canvas.
+   PREPROCESSING — untuk cetakan inkjet / dot-matrix
+   (huruf tebal, miring, bertitik-titik, di atas warna latar)
+   Semua fungsi menerima <img> hasil crop dan mengembalikan <canvas>.
    ============================================================ */
 
-/** Utility: draw image onto a new canvas, optionally upscaled. */
-function imageToCanvas(imgEl, scale) {
-  const s = scale || 1;
+const MAX_SIDE = 3200;   // batas sisi terpanjang agar tidak berat di HP
+
+/** Skala otomatis: crop kecil diperbesar sampai lebarnya ≈1400px (2×–6×). */
+function autoScale(imgEl) {
+  const w = imgEl.naturalWidth, h = imgEl.naturalHeight;
+  let s = Math.max(2, Math.min(6, 1400 / w));
+  s = Math.min(s, MAX_SIDE / Math.max(w, h));
+  return Math.max(1, s);
+}
+
+/**
+ * Canvas dasar: gambar diperbesar, diberi margin (Tesseract butuh ruang di tepi),
+ * dan boleh di-shear untuk meluruskan huruf miring (italic / foto agak serong).
+ * shearK > 0 : huruf yang condong ke kiri diluruskan; < 0 : sebaliknya.
+ */
+function makeBase(imgEl, scale, shearK = 0) {
+  const s = Math.max(0.5, Math.min(scale, MAX_SIDE / Math.max(imgEl.naturalWidth, imgEl.naturalHeight)));
+  const w = Math.round(imgEl.naturalWidth * s);
+  const h = Math.round(imgEl.naturalHeight * s);
+  const pad = Math.round(Math.max(14, h * 0.12));
+  const extra = Math.round(Math.abs(shearK) * h);
+
   const c = document.createElement('canvas');
-  c.width  = Math.round(imgEl.naturalWidth  * s);
-  c.height = Math.round(imgEl.naturalHeight * s);
-  c.getContext('2d').drawImage(imgEl, 0, 0, c.width, c.height);
+  c.width  = w + 2 * pad + extra;
+  c.height = h + 2 * pad;
+  const ctx = c.getContext('2d', { willReadFrequently: true });
+
+  // warna isian margin = warna latar di pojok kiri-atas crop
+  const t = document.createElement('canvas');
+  t.width = t.height = 1;
+  const tctx = t.getContext('2d', { willReadFrequently: true });
+  tctx.drawImage(imgEl, 0, 0, Math.min(4, imgEl.naturalWidth), Math.min(4, imgEl.naturalHeight), 0, 0, 1, 1);
+  const px = tctx.getImageData(0, 0, 1, 1).data;
+  ctx.fillStyle = `rgb(${px[0]},${px[1]},${px[2]})`;
+  ctx.fillRect(0, 0, c.width, c.height);
+
+  ctx.imageSmoothingEnabled = true;
+  ctx.imageSmoothingQuality = 'high';
+  // x' = x + k·y + e   (shear terhadap titik tengah tinggi gambar)
+  ctx.setTransform(1, 0, shearK, 1, pad - shearK * h / 2 + Math.abs(shearK) * h / 2, pad);
+  ctx.drawImage(imgEl, 0, 0, w, h);
+  ctx.setTransform(1, 0, 0, 1, 0, 0);
   return c;
 }
 
-/** Compute upscale factor so shortest side is at least targetPx. */
-function upscaleFactor(imgEl, targetPx) {
-  const minSide = Math.min(imgEl.naturalWidth, imgEl.naturalHeight);
-  return minSide < targetPx ? targetPx / minSide : 1;
+function getGray(c) {
+  const id = c.getContext('2d', { willReadFrequently: true }).getImageData(0, 0, c.width, c.height);
+  const g = new Uint8ClampedArray(c.width * c.height);
+  for (let i = 0, j = 0; i < id.data.length; i += 4, j++) {
+    g[j] = 0.299 * id.data[i] + 0.587 * id.data[i + 1] + 0.114 * id.data[i + 2];
+  }
+  return g;
 }
 
-/**
- * Variant 1 — Original (no pixel changes, only upscale if too small).
- * Gives Tesseract the unmodified image, which often works best on
- * high-quality or already-clean photos.
- */
-function prepOriginal(imgEl) {
-  const scale = upscaleFactor(imgEl, 800);
-  return imageToCanvas(imgEl, scale);
-}
-
-/**
- * Variant 2 — Upscale 2× (regardless of size).
- * Bigger pixels = better for Tesseract with small print.
- */
-function prepUpscale(imgEl) {
-  return imageToCanvas(imgEl, 2);
-}
-
-/**
- * Variant 3 — Grayscale only (no contrast change).
- * Removes color noise while preserving natural tonal range.
- */
-function prepGrayscale(imgEl) {
-  const scale = upscaleFactor(imgEl, 1200);
-  const c = imageToCanvas(imgEl, scale);
-  const ctx = c.getContext('2d');
-  const id = ctx.getImageData(0, 0, c.width, c.height);
-  const d  = id.data;
-  for (let i = 0; i < d.length; i += 4) {
-    const g = 0.299 * d[i] + 0.587 * d[i+1] + 0.114 * d[i+2];
-    d[i] = d[i+1] = d[i+2] = g;
+function grayToCanvas(g, w, h) {
+  const c = document.createElement('canvas');
+  c.width = w; c.height = h;
+  const ctx = c.getContext('2d', { willReadFrequently: true });
+  const id = ctx.createImageData(w, h);
+  for (let i = 0; i < g.length; i++) {
+    id.data[i * 4] = id.data[i * 4 + 1] = id.data[i * 4 + 2] = g[i];
+    id.data[i * 4 + 3] = 255;
   }
   ctx.putImageData(id, 0, 0);
   return c;
 }
 
-/**
- * Variant 4 — High contrast (grayscale + strong contrast stretch).
- * Best for faded or low-contrast labels.
- */
-function prepHighContrast(imgEl) {
-  const scale = upscaleFactor(imgEl, 1200);
-  const c = imageToCanvas(imgEl, scale);
-  const ctx = c.getContext('2d');
-  const id = ctx.getImageData(0, 0, c.width, c.height);
-  const d  = id.data;
-  const CONTRAST   = 2.2;
-  const BRIGHTNESS = 15;
-  for (let i = 0; i < d.length; i += 4) {
-    const g = 0.299 * d[i] + 0.587 * d[i+1] + 0.114 * d[i+2];
-    let v = CONTRAST * (g - 128) + 128 + BRIGHTNESS;
-    v = Math.max(0, Math.min(255, v));
-    d[i] = d[i+1] = d[i+2] = v;
-  }
-  ctx.putImageData(id, 0, 0);
-  return c;
-}
-
-/**
- * Variant 5 — Otsu-inspired global threshold (grayscale → black/white).
- * Best for crisp printed text on clean backgrounds.
- */
-function prepThreshold(imgEl, invert) {
-  const scale = upscaleFactor(imgEl, 1400);
-  const c = imageToCanvas(imgEl, scale);
-  const ctx = c.getContext('2d');
-  const id = ctx.getImageData(0, 0, c.width, c.height);
-  const d  = id.data;
-
-  // Step 1: grayscale + build histogram
+/** Regangkan kontras: persentil 2% → 0, 98% → 255. */
+function stretchGray(g) {
   const hist = new Uint32Array(256);
-  const gray = new Uint8Array(d.length / 4);
-  for (let i = 0, j = 0; i < d.length; i += 4, j++) {
-    const g = Math.round(0.299 * d[i] + 0.587 * d[i+1] + 0.114 * d[i+2]);
-    gray[j] = g;
-    hist[g]++;
-  }
+  for (let i = 0; i < g.length; i++) hist[g[i]]++;
+  const at = p => { let a = 0; for (let i = 0; i < 256; i++) { a += hist[i]; if (a >= g.length * p) return i; } return 255; };
+  const lo = at(0.02), hi = Math.max(lo + 1, at(0.98));
+  const out = new Uint8ClampedArray(g.length);
+  for (let i = 0; i < g.length; i++) out[i] = (g[i] - lo) * 255 / (hi - lo);
+  return out;
+}
 
-  // Step 2: Otsu's threshold calculation
-  const total = gray.length;
-  let sum = 0;
-  for (let t = 0; t < 256; t++) sum += t * hist[t];
-  let sumB = 0, wB = 0, maxVar = 0, threshold = 128;
+function otsuLevel(g) {
+  const hist = new Uint32Array(256);
+  for (let i = 0; i < g.length; i++) hist[g[i]]++;
+  let sum = 0; for (let t = 0; t < 256; t++) sum += t * hist[t];
+  let sB = 0, wB = 0, best = 0, thr = 128;
   for (let t = 0; t < 256; t++) {
-    wB += hist[t];
-    if (wB === 0) continue;
-    const wF = total - wB;
-    if (wF === 0) break;
-    sumB += t * hist[t];
-    const mB = sumB / wB;
-    const mF = (sum - sumB) / wF;
-    const v = wB * wF * (mB - mF) * (mB - mF);
-    if (v > maxVar) { maxVar = v; threshold = t; }
+    wB += hist[t]; if (!wB) continue;
+    const wF = g.length - wB; if (!wF) break;
+    sB += t * hist[t];
+    const v = wB * wF * (sB / wB - (sum - sB) / wF) ** 2;
+    if (v > best) { best = v; thr = t; }
   }
+  return thr;
+}
 
-  // Step 3: apply threshold
-  for (let j = 0; j < gray.length; j++) {
-    const i = j * 4;
-    let bit = gray[j] > threshold ? 255 : 0;
-    if (invert) bit = 255 - bit;
-    d[i] = d[i+1] = d[i+2] = bit;
+function binarize(g, thr, invert) {
+  const out = new Uint8ClampedArray(g.length);
+  for (let i = 0; i < g.length; i++) {
+    const bit = g[i] > thr ? 255 : 0;
+    out[i] = invert ? 255 - bit : bit;
   }
-  ctx.putImageData(id, 0, 0);
-  return c;
+  return out;
+}
+
+/** Blur kotak (2 lintasan, separable) — dipakai untuk menyambung titik-titik dot matrix. */
+function boxBlur(g, w, h, r) {
+  const pass = (src, horizontal) => {
+    const out = new Float32Array(src.length);
+    const lenMain = horizontal ? w : h, lenCross = horizontal ? h : w;
+    for (let k = 0; k < lenCross; k++) {
+      const idx = i => horizontal ? k * w + i : i * w + k;
+      let acc = 0, cnt = 0;
+      for (let i = 0; i < Math.min(r, lenMain); i++) { acc += src[idx(i)]; cnt++; }
+      for (let i = 0; i < lenMain; i++) {
+        if (i + r < lenMain) { acc += src[idx(i + r)]; cnt++; }
+        if (i - r - 1 >= 0)  { acc -= src[idx(i - r - 1)]; cnt--; }
+        out[idx(i)] = acc / cnt;
+      }
+    }
+    return out;
+  };
+  let a = pass(g, true); a = pass(a, false);
+  a = pass(a, true);     a = pass(a, false);
+  return Uint8ClampedArray.from(a);
+}
+
+/** Filter minimum (erosi abu-abu) = menebalkan teks gelap. */
+function minFilter(g, w, h, r) {
+  const pass = (src, horizontal) => {
+    const out = new Uint8ClampedArray(src.length);
+    const lenMain = horizontal ? w : h, lenCross = horizontal ? h : w;
+    for (let k = 0; k < lenCross; k++) for (let i = 0; i < lenMain; i++) {
+      let m = 255;
+      for (let d = -r; d <= r; d++) {
+        const j = i + d; if (j < 0 || j >= lenMain) continue;
+        const v = src[horizontal ? k * w + j : j * w + k];
+        if (v < m) m = v;
+      }
+      out[horizontal ? k * w + i : i * w + k] = m;
+    }
+    return out;
+  };
+  return pass(pass(g, true), false);
+}
+
+/** Threshold lokal (integral image) — tahan bayangan & permukaan kemasan yang tidak rata. */
+function adaptiveGray(g, w, h, win, bias) {
+  const W = w + 1, ii = new Float64Array(W * (h + 1));
+  for (let y = 0; y < h; y++) {
+    let row = 0;
+    for (let x = 0; x < w; x++) { row += g[y * w + x]; ii[(y + 1) * W + x + 1] = ii[y * W + x + 1] + row; }
+  }
+  const r = win >> 1, out = new Uint8ClampedArray(g.length);
+  for (let y = 0; y < h; y++) for (let x = 0; x < w; x++) {
+    const x0 = Math.max(0, x - r), x1 = Math.min(w - 1, x + r), y0 = Math.max(0, y - r), y1 = Math.min(h - 1, y + r);
+    const n = (x1 - x0 + 1) * (y1 - y0 + 1);
+    const s = ii[(y1 + 1) * W + x1 + 1] - ii[y0 * W + x1 + 1] - ii[(y1 + 1) * W + x0] + ii[y0 * W + x0];
+    out[y * w + x] = g[y * w + x] < s / n - bias ? 0 : 255;
+  }
+  return out;
+}
+
+/** Bantu: jalankan fungsi pada gray base lalu kembalikan canvas. */
+function viaGray(imgEl, scale, fn, shearK = 0) {
+  const base = makeBase(imgEl, scale, shearK);
+  const w = base.width, h = base.height;
+  return grayToCanvas(fn(getGray(base), w, h, scale), w, h);
 }
 
 /* ============================================================
-   MULTI-PASS OCR ENGINE
+   VARIAN OCR
+   Urutan = yang paling sering berhasil lebih dulu (supaya bisa berhenti lebih awal).
+   psm 6  = satu blok teks (paling cocok untuk 2–3 baris cetakan tanggal)
+   psm 11 = teks tersebar (cadangan kalau baris tidak sejajar)
    ============================================================ */
-
-/**
- * OCR variant descriptor.
- * id must match the HTML element suffixes: vbar-{id}, vstatus-{id}
- */
 const OCR_VARIANTS = [
-  { id: 'original',  label: 'Foto Asli',         prep: imgEl => prepOriginal(imgEl)       },
-  { id: 'upscale',   label: 'Perbesar 2×',        prep: imgEl => prepUpscale(imgEl)        },
-  { id: 'gray',      label: 'Grayscale',           prep: imgEl => prepGrayscale(imgEl)      },
-  { id: 'contrast',  label: 'Kontras Tinggi',      prep: imgEl => prepHighContrast(imgEl)   },
-  { id: 'threshold', label: 'Threshold',           prep: imgEl => prepThreshold(imgEl, false) },
-  { id: 'invert',    label: 'Threshold Invert',    prep: imgEl => prepThreshold(imgEl, true)  },
+  // Cetakan dot-matrix paling akurat dibaca dari gambar berwarna asli pada BEBERAPA skala:
+  // digit seperti 9 vs 5 bisa tertukar di satu skala tetapi benar di skala lain → voting.
+  { id: 'color',    label: 'Warna asli',          psm: 6,  prep: (img, s) => makeBase(img, s) },
+  { id: 'color_lo', label: 'Skala lebih kecil',   psm: 6,  prep: (img, s) => makeBase(img, s * 0.8) },
+  { id: 'color_hi', label: 'Skala lebih besar',   psm: 6,  prep: (img, s) => makeBase(img, s * 1.25) },
+  { id: 'shearp',   label: 'Luruskan miring →',   psm: 6,  prep: (img, s) => makeBase(img, s, 0.15) },
+  { id: 'color_xl', label: 'Skala besar 1,6×',    psm: 6,  prep: (img, s) => makeBase(img, s * 1.6) },
+  { id: 'gray',     label: 'Kontras tinggi',      psm: 6,  prep: (img, s) => viaGray(img, s, g => stretchGray(g)) },
+  { id: 'sparse',   label: 'Teks tersebar',       psm: 11, prep: (img, s) => makeBase(img, s * 1.2) },
+  { id: 'shearn',   label: 'Luruskan miring ←',   psm: 6,  prep: (img, s) => makeBase(img, s, -0.15) },
+  { id: 'color_xs', label: 'Skala kecil 0,65×',   psm: 6,  prep: (img, s) => makeBase(img, s * 0.65) },
+  { id: 'dots',     label: 'Sambung titik',       psm: 6,  prep: (img, s) => viaGray(img, s, (g, w, h, sc) => {
+      const b = boxBlur(stretchGray(g), w, h, Math.max(1, Math.round(sc * 0.5)));
+      return binarize(b, otsuLevel(b), false);
+    }) },
+  { id: 'bold',     label: 'Tebalkan huruf',      psm: 6,  prep: (img, s) => viaGray(img, s, (g, w, h, sc) => {
+      const m = minFilter(stretchGray(g), w, h, Math.max(1, Math.round(sc * 0.4)));
+      return binarize(m, otsuLevel(m), false);
+    }) },
+  { id: 'adaptive', label: 'Threshold lokal',     psm: 6,  prep: (img, s) => viaGray(img, s, (g, w, h, sc) =>
+      adaptiveGray(stretchGray(g), w, h, Math.max(31, Math.round(sc * 14) | 1), 10)) },
+  { id: 'invert',   label: 'Terbalik (terang di gelap)', psm: 6, prep: (img, s) => viaGray(img, s, g => {
+      const st = stretchGray(g); return binarize(st, otsuLevel(st), true);
+    }) },
 ];
 
-/** Update the per-variant progress bar and status text. */
+/** Bangun baris progres per varian (dinamis, mengikuti OCR_VARIANTS). */
+function buildVariantRows() {
+  const box = $('variant-progress-list');
+  if (!box) return;
+  box.innerHTML = OCR_VARIANTS.map(v => `
+    <div class="variant-row" id="vrow-${v.id}">
+      <span class="vname">${v.label}</span>
+      <div class="vbar-track"><div class="vbar" id="vbar-${v.id}"></div></div>
+      <span class="vstatus" id="vstatus-${v.id}">menunggu…</span>
+    </div>`).join('');
+}
+
 function setVariantUI(id, pct, statusText, stateClass) {
   const bar = document.getElementById('vbar-' + id);
   const lbl = document.getElementById('vstatus-' + id);
@@ -587,108 +676,165 @@ function setVariantUI(id, pct, statusText, stateClass) {
   lbl.className   = 'vstatus' + (stateClass ? ' ' + stateClass : '');
 }
 
-/** Reset all variant UI rows to initial state. */
-function resetVariantUI() {
-  OCR_VARIANTS.forEach(v => setVariantUI(v.id, 0, 'menunggu…', ''));
-}
+function resetVariantUI() { buildVariantRows(); }
 
-/**
- * Run a single OCR pass with Tesseract.js.
- * @param {HTMLCanvasElement} canvas
- * @param {string} variantId  — used for per-row progress updates
- * @returns {Promise<string>}  OCR text
- */
-async function runOCROnCanvas(canvas, variantId) {
-  const result = await Tesseract.recognize(canvas, 'eng', {
+/* ============================================================
+   OCR ENGINE — satu worker dipakai ulang (lebih cepat) dengan
+   mode baca blok (PSM 6). Mode bawaan Tesseract (PSM 3) sering
+   menghasilkan teks KOSONG pada crop kecil, itulah penyebab
+   tanggal tidak terbaca sebelumnya.
+   ============================================================ */
+let ocrWorker = null;
+let currentVariantId = null;
+
+async function getWorker() {
+  if (ocrWorker) return ocrWorker;
+  const w = await Tesseract.createWorker('eng', 1, {
     logger: (m) => {
-      if (m.status === 'recognizing text') {
+      if (m.status === 'recognizing text' && currentVariantId) {
         const pct = Math.round(m.progress * 100);
-        setVariantUI(variantId, pct, `${pct}%`, '');
+        setVariantUI(currentVariantId, pct, `${pct}%`, '');
       }
     },
   });
-  return result.data.text;
+  await w.setParameters({
+    // hanya karakter yang lazim di tanggal kedaluwarsa → mengurangi salah baca
+    tessedit_char_whitelist: '0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ/.-:, ',
+    preserve_interword_spaces: '1',
+    user_defined_dpi: '300',
+  });
+  ocrWorker = w;
+  return w;
 }
 
-/**
- * Score an extractExpiryDate() result object for ranking across variants.
- * 'certain' with expiry keyword beats 'certain' without beats 'confirm' beats null.
- */
-function scoreExtraction(result) {
-  if (!result) return -1;
-  if (result.type === 'certain') {
-    const ex = result.extraction;
-    let s = ex.keyword ? 200 : 100;
-    if (ex.normalizedDate && ex.normalizedDate.length === 10) s += 20;
-    if (ex.patternName && ex.patternName.includes('MMM')) s += 15;
-    return s;
+async function runOCROnCanvas(canvas, variant) {
+  const worker = await getWorker();
+  currentVariantId = variant.id;
+  await worker.setParameters({ tessedit_pageseg_mode: String(variant.psm) });
+  const { data } = await worker.recognize(canvas);
+  return data.text || '';
+}
+
+/* ------------------------------------------------------------
+   VOTING — hasil tiap varian dikumpulkan lalu dipilih yang paling
+   sering muncul. Salah baca satu digit (mis. 2029 → 2025) di satu
+   varian tidak lagi menentukan hasil akhir.
+   ------------------------------------------------------------ */
+function addVotes(votes, prodSet, extr, label) {
+  if (!extr) return;
+  (extr.prodKeys || []).forEach(k => prodSet.add(k));
+  const add = (c, w, kw) => {
+    const key = c.normalizedDate;
+    const cur = votes.get(key) || { entry: c, weight: 0, count: 0, keyword: null };
+    cur.weight += w;
+    cur.count  += 1;
+    if (kw) { cur.keyword = kw; cur.entry = c; }
+    votes.set(key, cur);
+  };
+  if (extr.type === 'certain') {
+    const ex = extr.extraction;
+    let w = ex.keyword ? 3 : 1;
+    if (ex.keyword && ex.afterKw === false) w = 1.5;   // tanggal di sebelum kata EXP: kurang meyakinkan
+    add(ex, w, ex.keyword);
+  } else if (extr.type === 'confirm') {
+    extr.candidates.forEach(c => add(c, 0.5, null));
   }
-  if (result.type === 'confirm') return 10;
-  return -1;
+}
+
+function dateFromKey(k) {           // "DD/MM/YYYY" → Date
+  const [d, m, y] = k.split('/').map(Number);
+  return new Date(y, m - 1, d);
+}
+
+function rankVotes(votes, prodSet) {
+  // tanggal produksi terbaru yang pernah terbaca
+  let latestProd = null;
+  prodSet.forEach(k => { const d = dateFromKey(k); if (!latestProd || d > latestProd) latestProd = d; });
+
+  return [...votes.entries()]
+    .filter(([k]) => !prodSet.has(k))                        // tanggal produksi bukan kandidat
+    .map(([k, v]) => {
+      let w = v.weight;
+      // tanggal kedaluwarsa tidak mungkin lebih awal dari tanggal produksi
+      if (latestProd && dateFromKey(k) < latestProd) w *= 0.25;
+      return { ...v, key: k, weight: w };
+    })
+    .sort((a, b) => b.weight - a.weight || b.entry.dateObject - a.entry.dateObject);
+}
+
+function canStopEarly(votes, prodSet, ran) {
+  if (ran < 4) return false;
+  const r = rankVotes(votes, prodSet);
+  if (!r.length || !r[0].keyword) return false;
+  const second = r[1] ? r[1].weight : 0;
+  return r[0].count >= 3 && r[0].weight - second >= 6;
+}
+
+function pickFromVotes(votes, prodSet, ran) {
+  const ranked = rankVotes(votes, prodSet);
+  if (!ranked.length) return { result: null, variantLabel: null };
+  const top = ranked[0];
+  const label = `${top.count} dari ${ran} percobaan`;
+  if (top.keyword || ranked.length === 1) {
+    const e = top.entry;
+    return {
+      result: { type: 'certain', extraction: {
+        keyword: top.keyword, rawMatch: e.rawMatch, normalizedDate: e.normalizedDate,
+        displayDate: e.displayDate, dateObject: e.dateObject, patternName: e.patternName,
+      } },
+      variantLabel: label,
+    };
+  }
+  return {
+    result: { type: 'confirm', candidates: ranked.slice(0, 6).map(r => r.entry) },
+    variantLabel: label,
+  };
 }
 
 /**
- * Run OCR on all preprocessing variants sequentially.
- * Merges confirm candidates across variants so the user sees all unique dates.
- * Returns { result, variantLabel } where result is the best single extraction.
+ * Jalankan semua varian secara berurutan (berhenti lebih awal kalau hasilnya sudah pasti).
+ * Mengembalikan { result, variantLabel, texts } — texts = teks mentah tiap varian (untuk debug).
  */
 async function runMultiPassOCR(imgEl) {
-  let bestResult      = null;
-  let bestScore       = -1;
-  let bestVariant     = null;
-  // Accumulate confirm candidates from all variants (may differ between variants)
-  const allConfirmCandidates = new Map(); // normalizedDate → candidate entry
+  const scale = autoScale(imgEl);
+  const votes = new Map();
+  const prodSet = new Set();
+  const texts = [];
+  let ran = 0;
   const total = OCR_VARIANTS.length;
 
   for (let i = 0; i < total; i++) {
     const v = OCR_VARIANTS[i];
-    const overallPct = Math.round(5 + (i / total) * 90);
-    setProgress(overallPct, `Variasi ${i + 1}/${total}: ${v.label}…`);
+    setProgress(Math.round(5 + (i / total) * 90), `Percobaan ${i + 1}/${total}: ${v.label}…`);
     setVariantUI(v.id, 5, 'mulai…', '');
 
     try {
-      const canvas = v.prep(imgEl);
-      const text   = await runOCROnCanvas(canvas, v.id);
-      const extr   = extractExpiryDate(text);
-      const score  = scoreExtraction(extr);
+      const canvas = v.prep(imgEl, scale);
+      const text   = await runOCROnCanvas(canvas, v);
+      ran++;
+      texts.push({ label: v.label, text });
 
-      // Update variant row UI
-      if (!extr) {
-        setVariantUI(v.id, 100, 'tidak ada tanggal', 'failed');
-      } else if (extr.type === 'certain') {
-        setVariantUI(v.id, 100, extr.extraction.normalizedDate, 'found');
-      } else if (extr.type === 'confirm') {
-        setVariantUI(v.id, 100, `${extr.candidates.length} kandidat`, 'found');
-        // Merge candidates into shared pool
-        extr.candidates.forEach(c => {
-          if (!allConfirmCandidates.has(c.normalizedDate)) {
-            allConfirmCandidates.set(c.normalizedDate, c);
-          }
-        });
-      }
+      const extr = extractExpiryDate(text);
+      addVotes(votes, prodSet, extr, v.label);
 
-      if (score > bestScore) {
-        bestScore   = score;
-        bestResult  = extr;
-        bestVariant = v.label;
-      }
-
+      if (!extr)                          setVariantUI(v.id, 100, 'tidak ada tanggal', 'failed');
+      else if (extr.type === 'certain')   setVariantUI(v.id, 100, extr.extraction.displayDate || extr.extraction.normalizedDate, 'found');
+      else                                setVariantUI(v.id, 100, `${extr.candidates.length} kandidat`, 'found');
     } catch (err) {
       console.warn(`OCR variant ${v.id} failed:`, err);
       setVariantUI(v.id, 100, 'error', 'vb-error');
     }
+
+    if (canStopEarly(votes, prodSet, ran)) {
+      for (let j = i + 1; j < total; j++) setVariantUI(OCR_VARIANTS[j].id, 100, 'dilewati', 'failed');
+      break;
+    }
   }
 
-  // If the best result is a 'confirm', replace its candidates with the merged pool
-  // so the user sees the union of all unique dates found across all variants
-  if (bestResult && bestResult.type === 'confirm' && allConfirmCandidates.size > 0) {
-    bestResult = {
-      type: 'confirm',
-      candidates: Array.from(allConfirmCandidates.values()).slice(0, 6),
-    };
-  }
+  // Semua percobaan error (mis. gagal memuat Tesseract) → lempar agar panel error tampil
+  if (ran === 0) throw new Error('Semua percobaan OCR gagal');
 
-  return { result: bestResult, variantLabel: bestVariant };
+  return { ...pickFromVotes(votes, prodSet, ran), texts };
 }
 
 /* ============================================================
@@ -899,7 +1045,7 @@ const KEYWORDS = [
   'USE BEFORE DATE',  'USE BEFORE',  'USE BY DATE',   'USE BY',
   'EXPIRY DATE', 'EXPIRATION DATE', 'EXPIRATION', 'EXPIRY', 'EXPIRED',
   // Short English codes
-  'EXP DATE', 'EXP', 'BBE', 'BB',
+  'EXP DATE', 'EXP', 'EXF', 'EXR', 'BBE', 'BB',
   // Indonesian
   'BAIK DIGUNAKAN SEBELUM', 'TANGGAL KADALUARSA', 'TANGGAL KEDALUWARSA',
   'KADALUARSA', 'KEDALUWARSA',
@@ -917,7 +1063,7 @@ const PROD_KEYWORDS = [
   'MANUFACTURING DATE', 'DATE OF MANUFACTURE', 'DATE OF MFG',
   'PRODUCTION DATE', 'DATE OF PRODUCTION',
   // Common codes
-  'MFG DATE', 'MFD DATE', 'MFG', 'MFD', 'DOM',
+  'MFG DATE', 'MFD DATE', 'MFG', 'MFD', 'MFQ', 'MPG', 'MFC', 'MF6', 'MEG', 'DOM',
   'PROD DATE', 'PROD', 'PRODUCTION',
   // Lot / batch identifiers
   'LOT NO', 'LOT NUMBER', 'LOT', 'BATCH NO', 'BATCH NUMBER', 'BATCH',
@@ -1083,6 +1229,7 @@ function buildDateEntry(m, pattern, kwLabel, kwType) {
 function scoreEntry(entry) {
   let s = 0;
   if (entry.type === 'expiry')      s += 200;
+  if (entry.type === 'expiry' && entry.afterKw) s += 40;
   if (entry.type === 'unlabelled')  s += 50;
   // production dates should never win — they get 0 bonus
   if (!MONTH_ONLY_PATTERNS.has(entry.patternName)) s += 30;  // ada hari yang nyata → lebih spesifik
@@ -1107,6 +1254,49 @@ function dedupeEntries(entries) {
   return Array.from(seen.values());
 }
 
+
+/* ----------------------------------------------------------
+   Pembersihan teks OCR khusus cetakan dot-matrix:
+   - "EXP21FEB2029" (tanpa spasi)  → "EXP 21FEB2029"
+   - "21FE82026" / "21FEBR2025"    → "21FEB2026" / "21FEB2025"
+   - "21FEB2029S" (huruf nyasar)   → "21FEB2029"
+   ---------------------------------------------------------- */
+const MONTH_GLITCHES = [
+  ['FE8', 'FEB'], ['FEBR', 'FEB'], ['FEBP', 'FEB'], ['AU6', 'AUG'], ['5EP', 'SEP'],
+  ['SE9', 'SEP'], ['0CT', 'OCT'], ['N0V', 'NOV'], ['DE0', 'DEC'], ['JU1', 'JUL'],
+  ['JUI', 'JUL'], ['JAH', 'JAN'], ['MAF', 'MAR'], ['APF', 'APR'],
+].map(([bad, good]) => [new RegExp(`(?<![A-Z])${bad}(?![A-Z])`, 'g'), good]);
+
+const KW_GLUE_RE  = /\b(EXPIRY|EXPIRED|EXP|EXF|EXR|BBE|BB|ED|MFG|MFD|MFQ|MPG|MFC|PROD)(?=\d)/g;
+
+// Kata kunci diikuti karakter nyasar sebelum tanggal (":" terbaca "T", "1", "8", dst.):
+//   "EXP121FEB2029" → "EXP 21FEB2029"   "EXPT21FEB2029" → "EXP 21FEB2029"   "EXP 8 21FEB2025" → "EXP 21FEB2025"
+// Satu angka nyasar hanya dibuang kalau sesudahnya masih ada hari 2 digit + bulan (jadi hari asli seperti "11FEB" aman).
+const KW_STRAY_RE = new RegExp(
+  `\\b(EXPIRY|EXPIRED|EXP|EXF|EXR|BBE|BB|ED|MFG|MFD|MFQ|MPG|MFC|MEG|PROD)` +
+  `[\\s:;.,'!|=_\\-]*[A-Z]?(?:\\d\\s*(?=[0-3]\\d(?:${MALL})))?\\s*(?=[0-3]?\\d(?:${MALL}))`, 'g');
+
+// Huruf nyasar di antara bulan dan tahun: "FEBRB2029" → "FEB2029"
+const MONTH_JUNK_RE = new RegExp(`(${MALL})[A-Z]{1,2}(?=20\\d{2}|[SZ][O0]\\d{2})`, 'g');
+const DAY_GLUE_RE = new RegExp(`(?<=[A-Z])(?=\\d{1,2}(?:${MALL})\\d)`, 'g');
+
+function cleanOCRText(raw) {
+  let t = normaliseOCRNoise(raw).toUpperCase();
+  MONTH_GLITCHES.forEach(([re, good]) => { t = t.replace(re, good); });
+  t = t.replace(KW_STRAY_RE, '$1 ');
+  t = t.replace(KW_GLUE_RE, '$1 ');
+  t = t.replace(DAY_GLUE_RE, ' ');
+  t = t.replace(MONTH_JUNK_RE, '$1');
+  // angka 2 dan 0 awal tahun terbaca "SO" / "ZO": "FEBSO29" → "FEB2029"
+  t = t.replace(new RegExp(`((?:${MALL})\\s?)[SZ]O(\\d{2})`, 'g'), '$120$2');
+  t = t.replace(/\b(20\d{2})[A-Z](?=\s|$)/g, '$1');   // huruf nyasar tepat setelah tahun
+  // satu angka nyasar setelah tahun 4 digit yang menempel pada nama bulan: "21FEB20295" → "21FEB2029"
+  t = t.replace(new RegExp(`((?:${MALL})\\s?20\\d{2})\\d(?=\\s|$)`, 'g'), '$1');
+  // angka 2 terbaca S/Z pada awal tahun: "FEBS029" → "FEB2029"
+  t = t.replace(new RegExp(`((?:${MALL})\\s?)[SZ](0\\d{2})(?=\\s|$)`, 'g'), '$12$2');
+  return t.replace(/\s+/g, ' ').trim();
+}
+
 /**
  * extractExpiryDate — context-aware extraction.
  *
@@ -1121,10 +1311,7 @@ function extractExpiryDate(ocrText) {
   if (!ocrText || !ocrText.trim()) return null;
 
   // Step 1: normalise OCR noise → uppercase → collapse whitespace
-  const text = normaliseOCRNoise(ocrText)
-    .toUpperCase()
-    .replace(/\s+/g, ' ')
-    .trim();
+  const text = cleanOCRText(ocrText);
 
   // Step 2: collect ALL dates from the whole text with context labels
   const allEntries = [];
@@ -1135,6 +1322,8 @@ function extractExpiryDate(ocrText) {
     while (true) {
       const pos = text.indexOf(kw, idx);
       if (pos === -1) break;
+      // Kata kunci pendek (ED, BB, EXP…) tidak boleh berada di tengah kata (mis. "MANUFACTURED")
+      if (kw.length <= 3 && pos > 0 && /[A-Z]/.test(text[pos - 1])) { idx = pos + 1; continue; }
       // Look in KW_WINDOW chars after the keyword, and up to 25 chars before it
       // (some labels appear as "15/06/2026 EXP")
       const start = Math.max(0, pos - 25);
@@ -1144,7 +1333,10 @@ function extractExpiryDate(ocrText) {
         let m;
         while ((m = pattern.regex.exec(slice)) !== null) {
           const e = buildDateEntry(m, pattern, kw, 'expiry');
-          if (e) allEntries.push(e);
+          if (e) {
+            e.afterKw = m.index >= (pos - start);   // tanggal setelah kata EXP = lebih meyakinkan
+            allEntries.push(e);
+          }
         }
       }
       idx = pos + 1;
@@ -1188,7 +1380,7 @@ function extractExpiryDate(ocrText) {
 
   // Step 3: if we have confirmed expiry dates, pick the best and return 'certain'
   if (expiryEntries.length > 0) {
-    expiryEntries.sort((a, b) => scoreEntry(b) - scoreEntry(a));
+    expiryEntries.sort((a, b) => scoreEntry(b) - scoreEntry(a) || b.dateObject - a.dateObject);
     const best = expiryEntries[0];
     return {
       type: 'certain',
@@ -1199,7 +1391,9 @@ function extractExpiryDate(ocrText) {
         displayDate:    best.displayDate,
         dateObject:     best.dateObject,
         patternName:    best.patternName,
+        afterKw:        best.afterKw,
       },
+      prodKeys: Array.from(prodDateKeys),
     };
   }
 
@@ -1221,7 +1415,7 @@ function extractExpiryDate(ocrText) {
 
   // Deduplicate
   const unique = dedupeEntries(unlabelled);
-  unique.sort((a, b) => scoreEntry(b) - scoreEntry(a));
+  unique.sort((a, b) => scoreEntry(b) - scoreEntry(a) || b.dateObject - a.dateObject);
 
   // Step 5: single unlabelled date → return 'certain' (nothing to disambiguate)
   if (unique.length === 1) {
@@ -1236,12 +1430,14 @@ function extractExpiryDate(ocrText) {
         dateObject:     e.dateObject,
         patternName:    e.patternName,
       },
+      prodKeys: Array.from(prodDateKeys),
     };
   }
 
   // Step 6: multiple unlabelled dates → ask user to confirm
   return {
     type: 'confirm',
+    prodKeys: Array.from(prodDateKeys),
     candidates: unique.slice(0, 6).map(e => ({
       normalizedDate: e.normalizedDate,
       displayDate:    e.displayDate,
@@ -1357,8 +1553,31 @@ function showConfirmPanel(candidates) {
  * Receives { result, variantLabel } from runMultiPassOCR.
  * result: { type: 'certain', extraction } | { type: 'confirm', candidates } | null
  */
-function renderResult({ result, variantLabel }) {
+function showCropInResult() {
+  const img  = $('result-crop-img');
+  const wrap = $('result-crop-wrap');
+  if (!img || !wrap) return;
+  if (state.cropDataURL) { img.src = state.cropDataURL; wrap.classList.remove('hidden'); }
+  else                   { wrap.classList.add('hidden'); }
+}
+
+function showOcrDebug(texts) {
+  const box = $('ocr-debug');
+  const pre = $('ocr-debug-text');
+  if (!box || !pre) return;
+  if (!texts || !texts.length) { box.classList.add('hidden'); return; }
+  pre.textContent = texts
+    .map(t => `[${t.label}]\n${(t.text || '').trim() || '(kosong)'}`)
+    .join('\n\n');
+  box.classList.remove('hidden');
+}
+
+function renderResult({ result, variantLabel, texts }) {
   progressWrap.classList.add('hidden');
+
+  // Foto crop SELALU ditampilkan (berhasil maupun gagal), plus teks mentah OCR untuk diagnosa
+  showCropInResult();
+  showOcrDebug(texts);
 
   // Show which preprocessing variant produced the best result
   const srcWrap = $('result-source');
@@ -1414,6 +1633,8 @@ function resetAll() {
   progressWrap.classList.add('hidden');
   $('variant-progress-list').classList.add('hidden');
   $('result-source')?.classList.add('hidden');
+  $('result-crop-wrap')?.classList.add('hidden');
+  $('ocr-debug')?.classList.add('hidden');
   showResultPanels('none');
   btnUseCrop.disabled = true;
   btnRedoCrop.classList.add('hidden');
