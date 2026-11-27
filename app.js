@@ -6,7 +6,7 @@
 
 'use strict';
 
-/* ============================================================
+/* ===========================================================
    STATE
    ============================================================ */
 const state = {
@@ -820,23 +820,23 @@ async function runMultiPassOCR(imgEl) {
       if (!extr)                          setVariantUI(v.id, 100, 'tidak ada tanggal', 'failed');
       else if (extr.type === 'certain')   setVariantUI(v.id, 100, extr.extraction.displayDate || extr.extraction.normalizedDate, 'found');
       else                                setVariantUI(v.id, 100, `${extr.candidates.length} kandidat`, 'found');
+
+      // ★ BARU: crop sudah pasti area ED → tanggal valid pertama langsung dipakai
+      if (extr && extr.type === 'certain') {
+        for (let j = i + 1; j < total; j++) setVariantUI(OCR_VARIANTS[j].id, 100, 'dilewati', 'failed');
+        return { result: extr, variantLabel: v.label, texts };
+      }
     } catch (err) {
       console.warn(`OCR variant ${v.id} failed:`, err);
       setVariantUI(v.id, 100, 'error', 'vb-error');
     }
-
-    if (canStopEarly(votes, prodSet, ran)) {
-      for (let j = i + 1; j < total; j++) setVariantUI(OCR_VARIANTS[j].id, 100, 'dilewati', 'failed');
-      break;
-    }
   }
 
-  // Semua percobaan error (mis. gagal memuat Tesseract) → lempar agar panel error tampil
   if (ran === 0) throw new Error('Semua percobaan OCR gagal');
 
+  // Tidak ada yang 'certain' → pakai voting seperti sebelumnya (kandidat / tidak ketemu)
   return { ...pickFromVotes(votes, prodSet, ran), texts };
 }
-
 /* ============================================================
    PROGRESS HELPER
    ============================================================ */
